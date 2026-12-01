@@ -18,7 +18,7 @@ REINICIO_SEGUNDOS = 24 * 60 * 60
 
 
 class Ventanas:
-    """Diez páginas permanentes; el exceso usa contextos temporales."""
+    """Cinco páginas permanentes; el exceso usa contextos temporales."""
     def __init__(self, browser):
         self.browser = browser
         self.libres = []
@@ -220,7 +220,7 @@ async def servir(store, intervalo):
                     main_world_eval=True,
                 ) as browser:
                     ventanas = Ventanas(browser)
-                    await ventanas.preparar(10)
+                    await ventanas.preparar(5)
 
                     fin_ciclo = asyncio.Event()
                     ocupadas = [0]
@@ -233,7 +233,7 @@ async def servir(store, intervalo):
                                 fin_ciclo, intervalo, ocupadas
                             )
                         )
-                        for _ in range(10)
+                        for _ in range(5)
                     ]
 
                     limite = monotonic() + REINICIO_SEGUNDOS
@@ -245,17 +245,17 @@ async def servir(store, intervalo):
                             and monotonic() < limite
                             and browser.is_connected()
                         ):
-                            # Las diez ventanas comparten trabajo web y de fondo.
-                            # Si hay más de diez web esperando mientras todas
+                            # Las cinco ventanas comparten trabajo web y de fondo.
+                            # Si hay más de cinco web esperando mientras todas
                             # están ocupadas, se abren ventanas temporales.
-                            if ocupadas[0] == 10:
+                            if ocupadas[0] == 5:
                                 try:
                                     pendientes_web = await asyncio.to_thread(
                                         store.contar_web_pendientes
                                     )
 
                                     adicionales = max(
-                                        0, pendientes_web - 10 - len(extras)
+                                        0, pendientes_web - 5 - len(extras)
                                     )
 
                                     for _ in range(adicionales):
