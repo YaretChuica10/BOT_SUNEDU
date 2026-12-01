@@ -4,6 +4,7 @@ import asyncio
 import re
 import signal
 import sys
+import traceback
 from time import monotonic
 from uuid import uuid4
 
@@ -21,12 +22,14 @@ class Ventanas:
     def __init__(self, browser):
         self.browser = browser
         self.libres = []
+        self.ultima_recarga = {}
 
     async def crear(self):
         contexto = await self.browser.new_context()
         try:
             pagina = await contexto.new_page()
             await pagina.goto(PORTAL, wait_until='domcontentloaded', timeout=60000)
+            self.ultima_recarga[pagina] = monotonic()
             return contexto, pagina
         except BaseException:
             await contexto.close()
@@ -39,6 +42,21 @@ class Ventanas:
     async def new_context(self):
         permanente = bool(self.libres)
         pareja = self.libres.pop() if permanente else await self.crear()
+
+        if permanente:
+            contexto, pagina = pareja
+            if monotonic() - self.ultima_recarga.get(pagina, 0) >= 300:
+                try:
+                    await pagina.reload(
+                        wait_until='domcontentloaded',
+                        timeout=60000
+                    )
+                    self.ultima_recarga[pagina] = monotonic()
+                except Exception:
+                    self.ultima_recarga.pop(pagina, None)
+                    await contexto.close()
+                    pareja = await self.crear()
+
         return VentanaPrestada(self, pareja, permanente)
 
 
@@ -97,39 +115,6 @@ def clasificar(respuesta):
     return datos['grados'], None
 
 
-async def procesar(store, propietario, solicitud, dni, browser):
-    grados, error = [], 'DNI_INVALIDO'
-    if re.fullmatch(r'[0-9]{8}', dni):
-        try:
-            respuesta, _, _ = await consultar(solicitud, dni, browser)
-            grados, error = clasificar(respuesta)
-        except Exception:
-            error = 'CONSULTA_FALLIDA'
-    while True:
-        try:
-            await asyncio.to_thread(store.finalizar, solicitud, propietario, dni, grados, error)
-            registrar(solicitud, 'Error: ' + error if error else 'Completado')
-            return
-        except pyodbc.Error as exc:
-            # Errores transitorios conservan los resultados en memoria para reintentar.
-            codigo = str(exc.args[0]) if exc.args else ''
-            if codigo.startswith(('08', 'HYT', '40')):
-                registrar(solicitud, 'SQL no disponible; se reintentará guardar en 5 segundos.')
-                await asyncio.sleep(5)
-                continue
-            if error == 'SQL_GUARDADO_FALLIDO':
-                registrar(solicitud, 'No se pudo guardar el estado. Revisar solicitud Procesando.')
-                return
-            grados, error = [], 'SQL_GUARDADO_FALLIDO'
-        except ValueError as exc:
-            # Mensajes locales de validación; no contienen datos del documento.
-            registrar(solicitud, f'No se guardó: {exc}')
-            return
-        except Exception:
-            registrar(solicitud, 'No se pudo confirmar el estado SQL. Revisar solicitud Procesando.')
-            return
-
-
 async def pausa(stop, segundos):
     try:
         await asyncio.wait_for(stop.wait(), timeout=segundos)
@@ -137,99 +122,209 @@ async def pausa(stop, segundos):
         pass
 
 
-async def procesar_fondo(store, ventanas):
-    """Una sola consulta de fondo; el bucle principal atiende peticiones en paralelo."""
+async def procesar(store, propietario, solicitud, dni, ventanas, fin_ciclo):
+    error = None
+
+    if not re.fullmatch(r'[0-9]{8}', dni):
+        error = 'DNI_INVALIDO'
+    else:
+        try:
+            respuesta, _, _ = await consultar(solicitud, dni, ventanas)
+            grados, error = clasificar(respuesta)
+        except Exception:
+            error = 'CONSULTA_FALLIDA'
+
+    if error is None:
+        while True:
+            try:
+                await asyncio.to_thread(
+                    store.finalizar,
+                    solicitud, propietario, dni, grados
+                )
+                registrar(solicitud, 'Completado')
+                return
+            except pyodbc.Error as exc:
+                codigo = str(exc.args[0]) if exc.args else ''
+                if codigo.startswith(('08', 'HYT', '40')):
+                    registrar(
+                        solicitud,
+                        'SQL no disponible; se reintentará guardar en 5 segundos.'
+                    )
+                    await asyncio.sleep(5)
+                    continue
+                error = 'SQL_GUARDADO_FALLIDO'
+                break
+            except Exception as exc:
+                error = f'Guardado fallido ({type(exc).__name__})'
+                break
+
+    registrar(solicitud, f'{error}; se reintentará.')
+    await pausa(fin_ciclo, 20)
+
     try:
-        fila = await asyncio.to_thread(store.siguiente_fondo)
-        if fila is None:
-            return None
-        dni_id, dni = fila
-        etiqueta = f'fondo-ID-{dni_id}'
-        if not re.fullmatch(r'[0-9]{8}', dni):
-            registrar(etiqueta, 'DNI inválido; permanece pendiente.')
-            return False
-        respuesta, _, _ = await consultar(etiqueta, dni, ventanas)
-        grados, error = clasificar(respuesta)
-        if error:
-            registrar(etiqueta, f'{error}; permanece pendiente.')
-            return False
-        await asyncio.to_thread(store.finalizar_fondo, dni_id, dni, grados)
-        registrar(etiqueta, 'Guardado; PROCESADO_SUNEDU=1.')
-        return True
+        await asyncio.to_thread(store.liberar_peticion, solicitud)
     except Exception as exc:
-        mensaje = diagnostico_sql(exc) if isinstance(exc, pyodbc.Error) else f'Fallo de fondo ({type(exc).__name__}); permanece pendiente.'
-        registrar('fondo', mensaje)
-        return False
+        registrar(
+            solicitud,
+            f'No se pudo liberar la petición ({type(exc).__name__}).'
+        )
+
+
+async def trabajador(
+    store, propietario, ventanas, fin_ciclo, intervalo, ocupadas
+):
+    while not fin_ciclo.is_set():
+        try:
+            fila = await asyncio.to_thread(store.reclamar, propietario)
+        except Exception as exc:
+            mensaje = (
+                diagnostico_sql(exc) if isinstance(exc, pyodbc.Error)
+                else f'Error al tomar petición ({type(exc).__name__}).'
+            )
+            registrar('servicio', mensaje)
+            await pausa(fin_ciclo, intervalo)
+            continue
+
+        if fila is None:
+            await pausa(fin_ciclo, intervalo)
+            continue
+
+        ocupadas[0] += 1
+        try:
+            await procesar(store, propietario, *fila, ventanas, fin_ciclo)
+        finally:
+            ocupadas[0] -= 1
 
 
 async def servir(store, intervalo):
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
-    anterior = signal.signal(signal.SIGINT, lambda *_: loop.call_soon_threadsafe(stop.set))
-    anterior_term = signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(stop.set))
+
+    anterior = signal.signal(
+        signal.SIGINT,
+        lambda *_: loop.call_soon_threadsafe(stop.set)
+    )
+    anterior_term = signal.signal(
+        signal.SIGTERM,
+        lambda *_: loop.call_soon_threadsafe(stop.set)
+    )
     propietario = str(uuid4())
-    # En este flujo, el otro programa administra PETICIONES_SUNEDU desde SQL.
+
     try:
         while not stop.is_set():
-            tareas = set()
-            fondo = None
-            proximo_fondo = 0
             try:
-                async with AsyncCamoufox(headless='virtual' if sys.platform.startswith('linux') else False, main_world_eval=True) as browser:
+                await asyncio.to_thread(store.recuperar_peticiones)
+
+                async with AsyncCamoufox(
+                    headless='virtual' if sys.platform.startswith('linux') else False,
+                    main_world_eval=True,
+                ) as browser:
                     ventanas = Ventanas(browser)
-                    await ventanas.preparar(2)
-                    ventana_fondo = Ventanas(browser)
-                    await ventana_fondo.preparar(1)
-                    proxima_recarga_fondo = monotonic() + 300
+                    await ventanas.preparar(5)
+
+                    fin_ciclo = asyncio.Event()
+                    ocupadas = [0]
+                    extras = set()
+
+                    trabajadores = [
+                        asyncio.create_task(
+                            trabajador(
+                                store, propietario, ventanas,
+                                fin_ciclo, intervalo, ocupadas
+                            )
+                        )
+                        for _ in range(5)
+                    ]
+
                     limite = monotonic() + REINICIO_SEGUNDOS
-                    registrar('servicio', 'Navegador disponible; Ctrl+C detiene la recepción.')
+                    registrar('servicio', 'Navegador disponible.')
+
                     try:
-                        while not stop.is_set() and monotonic() < limite and browser.is_connected():
-                            if fondo is not None and fondo.done():
-                                correcto = fondo.result()
-                                fondo = None
-                                proximo_fondo = monotonic() + (0 if correcto is True else intervalo if correcto is None else 60)
-                            try:
-                                fila = await asyncio.to_thread(store.reclamar, propietario)
-                            except Exception as exc:
-                                mensaje = diagnostico_sql(exc) if isinstance(exc, pyodbc.Error) else 'Error interno al leer SQL.'
-                                registrar('servicio', mensaje)
-                                await pausa(stop, intervalo)
-                                continue
-                            if fila:
-                                # Sin semáforo: cada solicitud inicia su contexto independiente.
-                                tarea = asyncio.create_task(procesar(store, propietario, *fila, ventanas))
-                                tareas.add(tarea)
-                                tarea.add_done_callback(tareas.discard)
-                            else:
-                                if not tareas and fondo is None and monotonic() >= proximo_fondo:
-                                    if monotonic() >= proxima_recarga_fondo:
-                                        _, pagina = ventana_fondo.libres[0]
-                                        await pagina.reload(wait_until='domcontentloaded', timeout=60000)
-                                        proxima_recarga_fondo = monotonic() + 300
-                                    fondo = asyncio.create_task(procesar_fondo(store, ventana_fondo))
-                                espera = min(intervalo, max(0, limite - monotonic()))
-                                if fondo is not None:
-                                    await asyncio.wait({fondo}, timeout=espera)
-                                else:
-                                    await pausa(stop, espera)
+                        while (
+                            not stop.is_set()
+                            and monotonic() < limite
+                            and browser.is_connected()
+                        ):
+                            # Las cinco ventanas comparten trabajo web y de fondo.
+                            # Si hay más de cinco web esperando mientras todas
+                            # están ocupadas, se abren ventanas temporales.
+                            if ocupadas[0] == 5:
+                                try:
+                                    pendientes_web = await asyncio.to_thread(
+                                        store.contar_web_pendientes
+                                    )
+
+                                    adicionales = max(
+                                        0, pendientes_web - 5 - len(extras)
+                                    )
+
+                                    for _ in range(adicionales):
+                                        fila = await asyncio.to_thread(
+                                            store.reclamar,
+                                            propietario,
+                                            True
+                                        )
+                                        if fila is None:
+                                            break
+
+                                        temporales = Ventanas(browser)
+                                        tarea = asyncio.create_task(
+                                            procesar(
+                                                store, propietario,
+                                                *fila, temporales, fin_ciclo
+                                            )
+                                        )
+                                        extras.add(tarea)
+                                        tarea.add_done_callback(extras.discard)
+
+                                except Exception as exc:
+                                    registrar(
+                                        'servicio',
+                                        f'Error al revisar web '
+                                        f'({type(exc).__name__}).'
+                                    )
+
+                            await pausa(
+                                stop,
+                                min(
+                                    intervalo,
+                                    max(0, limite - monotonic())
+                                )
+                            )
                     finally:
-                        registrar('servicio', 'Esperando consultas y guardados pendientes.')
-                        if tareas:
-                            await asyncio.gather(*tareas)
-                        if fondo is not None:
-                            await fondo
+                        fin_ciclo.set()
+                        registrar(
+                            'servicio',
+                            'Esperando consultas pendientes.'
+                        )
+                        await asyncio.gather(*trabajadores)
+                        if extras:
+                            await asyncio.gather(*extras)
+
                 if not stop.is_set():
                     registrar('servicio', 'Reiniciando navegador.')
+
             except Exception as exc:
-                if stop.is_set():
-                    registrar('servicio', 'Finalizando el navegador tras la solicitud de cierre.')
-                else:
-                    registrar('servicio', f'Error de navegador ({type(exc).__name__}); se reintentará el arranque.')
-                    await pausa(stop, 5)
+                if not stop.is_set():
+                    if isinstance(exc, AttributeError):
+                        origen = traceback.extract_tb(exc.__traceback__)[-1]
+                        registrar(
+                            'servicio',
+                            f'AttributeError en {origen.name}:{origen.lineno}; '
+                            f'atributo {exc.name}.',
+                        )
+                    registrar(
+                        'servicio',
+                        f'Error de navegador ({type(exc).__name__}); '
+                        'se reintentará el arranque.'
+                    )
+                    await pausa(stop, 3)
+
     finally:
         signal.signal(signal.SIGINT, anterior)
         signal.signal(signal.SIGTERM, anterior_term)
+
     registrar('servicio', 'Detenido.')
+
 
 

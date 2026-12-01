@@ -51,56 +51,117 @@ class SqlStore:
         finally:
             con.close()
 
-    def reclamar(self, propietario):
-        # UPDATE y lectura de DNI forman una sola transacción.
+    def reclamar(self, propietario, solo_web=False):
+        filtro_web = 'AND TIPO_CONSULTA = 1' if solo_web else ''
+
         with self.conexion() as con:
-            fila = con.execute("""
+            fila = con.execute(f"""
                 ;WITH siguiente AS (
-                    SELECT TOP (1) * FROM dbo.PETICIONES_SUNEDU
-                    WITH (UPDLOCK, READPAST, READCOMMITTEDLOCK)
-                    WHERE FLAG IS NULL AND PETICIONTOMADA IS NULL
-                    ORDER BY ID_PETICION
+                    SELECT TOP (1) *
+                    FROM dbo.PETICIONES_SUNEDU
+                        WITH (UPDLOCK, READPAST, READCOMMITTEDLOCK)
+                    WHERE FLAG = 0
+                    AND PETICIONTOMADA = 0
+                    {filtro_web}
+                    ORDER BY TIPO_CONSULTA DESC, ID_PETICION ASC
                 )
-                UPDATE siguiente SET PETICIONTOMADA = 1
+                UPDATE siguiente
+                SET PETICIONTOMADA = 1, FECHA_CONSULTA = GETDATE(),
+                    FECHA_CONSULTA_FIN = NULL
                 OUTPUT inserted.ID_PETICION, inserted.ID_PERSONA;
             """).fetchone()
-            if not fila:
+
+            if fila is None:
                 return None
+
             documento = con.execute("""
-                SELECT d.ID, d.DNI FROM dbo.PERSONA p
-                JOIN dbo.DNI d ON d.ID = p.DNI WHERE p.ID = ?
+                SELECT d.DNI
+                FROM dbo.PERSONA p
+                JOIN dbo.DNI d ON d.ID = p.DNI
+                WHERE p.ID = ?
             """, fila[1]).fetchone()
-            # Un documento inexistente se registra como fallo sin consultar SUNEDU.
-            dni = str(documento[1]).strip() if documento and documento[1] is not None else ''
+
+            dni = (
+                str(documento[0]).strip()
+                if documento and documento[0] is not None
+                else ''
+            )
             return int(fila[0]), dni
 
-    def finalizar(self, solicitud, propietario, dni, grados, error=None):
+    def finalizar(self, solicitud, propietario, dni, grados):
         with self.conexion() as con:
             fila = con.execute("""
                 SELECT FLAG, PETICIONTOMADA, ID_PERSONA
                 FROM dbo.PETICIONES_SUNEDU WITH (UPDLOCK, HOLDLOCK)
                 WHERE ID_PETICION = ?
             """, solicitud).fetchone()
-            if not fila:
+
+            if fila is None:
                 raise RuntimeError('Petición inexistente')
             if fila[0] == 1:
                 return
-            if fila[0] is not None or fila[1] != 1:
+            if fila[0] != 0 or fila[1] != 1:
                 raise RuntimeError('La petición ya no está tomada')
-            if error:
-                return  # FLAG sigue NULL; el servicio informa el error por ID_PETICION.
+
             documento = con.execute("""
-                SELECT d.DNI FROM dbo.PERSONA p JOIN dbo.DNI d ON d.ID = p.DNI
+                SELECT d.DNI
+                FROM dbo.PERSONA p
+                JOIN dbo.DNI d ON d.ID = p.DNI
                 WHERE p.ID = ?
             """, fila[2]).fetchone()
+
             if not documento or str(documento[0]).strip() != dni:
                 raise RuntimeError('El documento de la petición cambió')
+
             self.guardar_grados(con, fila[2], grados)
+
             con.execute("""
-                UPDATE dbo.PETICIONES_SUNEDU SET FLAG = 1 WHERE ID_PETICION = ?
+                UPDATE dbo.PETICIONES_SUNEDU
+                SET FLAG = 1, FECHA_CONSULTA_FIN = GETDATE()
+                WHERE ID_PETICION = ?
             """, solicitud)
 
+    def liberar_peticion(self, solicitud):
+        with self.conexion() as con:
+            con.execute("""
+                UPDATE dbo.PETICIONES_SUNEDU
+                SET PETICIONTOMADA = 0
+                WHERE ID_PETICION = ?
+                AND FLAG = 0
+                AND PETICIONTOMADA = 1
+            """, solicitud)
+
+
+    def recuperar_peticiones(self):
+        # Se usa al arrancar; ejecutar una sola instancia del bot.
+        with self.conexion() as con:
+            con.execute("""
+                UPDATE dbo.PETICIONES_SUNEDU
+                SET PETICIONTOMADA = 0
+                WHERE FLAG = 0
+                AND PETICIONTOMADA = 1
+            """)
+
+
+    def contar_web_pendientes(self):
+        with self.conexion() as con:
+            return con.execute("""
+                SELECT COUNT(*)
+                FROM dbo.PETICIONES_SUNEDU
+                WHERE FLAG = 0
+                AND PETICIONTOMADA = 0
+                AND TIPO_CONSULTA = 1
+            """).fetchone()[0]
+
+    
     def guardar_grados(self, con, id_persona, grados):
+        if not grados:
+            con.execute("""
+                INSERT dbo.SUNEDU_V2 (ID_PERSONA, ULTIMA_FECHA)
+                VALUES (?, GETDATE())
+            """, id_persona)
+            return
+
         for grado in grados:
             valores = (grado.get('Grado o título'), fecha_sql(grado.get('Fecha de diploma')),
                        fecha_sql(grado.get('Fecha matrícula')), fecha_sql(grado.get('Fecha egreso')),
@@ -128,27 +189,68 @@ class SqlStore:
                     VALUES (?, ?, ?, ?, ?, ?, GETDATE())
                 """, *valores)
 
-    def siguiente_fondo(self):
+    '''def siguiente_fondo(self):
         with self.conexion() as con:
             fila = con.execute('EXEC dbo.SP_OBTENERDNI_SUELDO').fetchone()
             if fila is None:
                 fila = con.execute('EXEC dbo.SP_OBTENERDNI_DNI').fetchone()
             return (int(fila[0]), str(fila[1]).strip()) if fila else None
+'''
+
+    def siguiente_fondo(self):
+        with self.conexion() as con:
+            for procedimiento in (
+                'EXEC dbo.SP_OBTENERDNI_SUELDO',
+                'EXEC dbo.SP_OBTENERDNI_DNI',
+            ):
+                candidatos = con.execute(procedimiento).fetchall()
+
+                for fila in candidatos:
+                    reservado = con.execute("""
+                        UPDATE dbo.DNI
+                        SET TOMADO = 1
+                        OUTPUT inserted.ID
+                        WHERE ID = ?
+                        AND TOMADO = 0
+                        AND PROCESADO_SUNEDU = 0
+                    """, int(fila[0])).fetchone()
+
+                    if reservado is not None:
+                        return int(fila[0]), str(fila[1]).strip()
+
+        return None
 
     def finalizar_fondo(self, dni_id, dni, grados):
         with self.conexion() as con:
-            documento = con.execute('SELECT DNI, PROCESADO_SUNEDU FROM dbo.DNI WITH (UPDLOCK, HOLDLOCK) WHERE ID = ?', dni_id).fetchone()
+            documento = con.execute('SELECT DNI, PROCESADO_SUNEDU, TOMADO FROM dbo.DNI WITH (UPDLOCK, HOLDLOCK) WHERE ID = ?', dni_id).fetchone()
             if not documento or str(documento[0]).strip() != dni:
                 raise ValueError('Documento de fondo cambiado o inexistente')
             if documento[1] == 1:
                 return
+            if documento[2] != 1:
+                raise ValueError('El DNI de fondo no está reservado')
             personas = con.execute('SELECT ID FROM dbo.PERSONA WHERE DNI = ? ORDER BY ID', dni_id).fetchall()
             if not personas:
                 raise ValueError('No existe PERSONA asociada al documento de fondo')
             for persona in personas:
                 self.guardar_grados(con, persona[0], grados)
             con.execute('EXEC dbo.SP_ACTUALIZAR_PROCES0_DNI @DniId = ?', dni_id)
+            con.execute('UPDATE dbo.DNI SET TOMADO = 0 WHERE ID = ?', dni_id)
 
+    def liberar_fondo(self, dni_id):
+        with self.conexion() as con:
+            con.execute("""
+                UPDATE dbo.DNI SET TOMADO = 0
+                WHERE ID = ? AND PROCESADO_SUNEDU = 0
+            """, dni_id)
+
+    def liberar_pendientes(self):
+        # Usar solo si hay una instancia del bot.
+        with self.conexion() as con:
+            con.execute("""
+                UPDATE dbo.DNI SET TOMADO = 0
+                WHERE TOMADO = 1 AND PROCESADO_SUNEDU = 0
+            """)
 
 
 def fecha_sql(valor):
