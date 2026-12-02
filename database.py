@@ -167,7 +167,7 @@ class SqlStore:
                        grado.get('Fecha matrícula'), grado.get('Fecha egreso'),
                        grado.get('Institución'), id_persona)
             if not valores[0] or not valores[4]:
-                raise ValueError('Falta título o institución para identificar el grado')
+                continue
             existentes = con.execute("""
                 SELECT ID_SUNEDU, DIPLFEC FROM dbo.SUNEDU_V2 WITH (UPDLOCK, HOLDLOCK)
                 WHERE ID_PERSONA = ? AND GRADTITU = ? AND UNIVERSIDAD = ?
