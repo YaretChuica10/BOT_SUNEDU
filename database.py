@@ -41,7 +41,7 @@ class SqlStore:
     @contextmanager
     def conexion(self):
         con = pyodbc.connect(self.connection_string, timeout=10, autocommit=False)
-        con.timeout = 30
+        con.timeout = 20
         try:
             yield con
             con.commit()
@@ -163,8 +163,8 @@ class SqlStore:
             return
 
         for grado in grados:
-            valores = (grado.get('Grado o título'), fecha_sql(grado.get('Fecha de diploma')),
-                       fecha_sql(grado.get('Fecha matrícula')), fecha_sql(grado.get('Fecha egreso')),
+            valores = (grado.get('Grado o título'), grado.get('Fecha de diploma'),
+                       grado.get('Fecha matrícula'), grado.get('Fecha egreso'),
                        grado.get('Institución'), id_persona)
             if not valores[0] or not valores[4]:
                 raise ValueError('Falta título o institución para identificar el grado')

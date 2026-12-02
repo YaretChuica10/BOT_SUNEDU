@@ -99,9 +99,9 @@ def registrar(numero, mensaje):
 
 async def acceso_directo(page, dni):
     try:
-        await page.goto(DIRECTO, wait_until="domcontentloaded", timeout=30000)
+        await page.goto(DIRECTO, wait_until="domcontentloaded", timeout=20000)
         await page.locator('input[formcontrolname="dni"]').fill(dni)
-        limite = monotonic() + 30
+        limite = monotonic() + 20
         while monotonic() < limite:
             if await page.evaluate('''mw:(() => {
                 const response = document.querySelector('[name="cf-turnstile-response"]');
@@ -126,7 +126,7 @@ async def consultar(numero, dni, browser):
         async with await browser.new_context() as context:
             page = await context.new_page()
             etapa = 'abrir formulario'
-            page.set_default_timeout(30000)
+            page.set_default_timeout(20000)
             reutilizable = getattr(context, 'reutilizable', False)
             frame = None if reutilizable else await acceso_directo(page, dni)
             if frame is None:
@@ -146,7 +146,7 @@ async def consultar(numero, dni, browser):
             await frame.locator('input[formcontrolname="dni"]').fill(dni)
             etapa = 'validación Cloudflare'
             registrar(numero, "Formulario completado. Esperando validación normal.")
-            limite = monotonic() + 30
+            limite = monotonic() + 20
             while True:
                 validado = await frame.evaluate('''mw:(() => {
                     const response = document.querySelector(
@@ -161,7 +161,7 @@ async def consultar(numero, dni, browser):
                     break
                 if monotonic() >= limite:
                     raise ConsultaCamoufoxError(
-                        "No se detectó validación automática en 30 segundos. "
+                        "No se detectó validación automática en 20 segundos. "
                         "Cloudflare puede requerir intervención humana o presentar un error de carga."
                     )
                 await asyncio.sleep(0.25)
@@ -171,7 +171,7 @@ async def consultar(numero, dni, browser):
                 urlsplit(response.url).hostname == "constanciasapi.sunedu.gob.pe"
                 and urlsplit(response.url).path == API_PATH
                 and response.request.method == "POST"
-            ), timeout=30000) as pending:
+            ), timeout=20000) as pending:
                 await frame.get_by_text("Buscar", exact=True).click()
             response = await pending.value
             registrar(numero, f'Respuesta SUNEDU HTTP {response.status}.')
